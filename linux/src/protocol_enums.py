@@ -62,8 +62,10 @@ class PacketTag(IntEnum):
     I2C_ERRORS = 76
     REBOOT = 78
     STATE = 79  # flight/boot-state breadcrumb, one byte, emitted on change
+    BB_DOWNLOAD = 80  # ground-only SD block: u32 block + u32 CRC + 512 B
     GPS_DETAIL = 81  # paged GNSS constellation/satellite/UBX detail
     DIAG_AXIS = 82   # high-rate in-flight single/dual axis diagnostic
+    THROTTLE = 83    # ConditionThrottle demand / command / rule
     UNUSED_ALTITUDE_CONTROL = 60
     UNUSED_SOARING = 61
     CALIBRATION = 62
@@ -119,7 +121,10 @@ class MiscCommand(IntEnum):
     # Slot 12 retained: black-box log cycling removed with the black-box remnants 2026-11-19. Wire value kept so ESC_PROG=13 does not shift.
     CYCLE_BB_LOG_UNUSED = 12
     ESC_PROG = 13         # Enter ESC programming (4way/MSP runtime feed-through)
-    SET_DIAG_AXIS = 14    # Select in-flight diagnostic axis stream
+    UNUSED_14 = 14        # Retired in-flight diagnostic axis selector
+    SD_CARD_TEST = 15     # Bench-only SD card sector read probe
+    RESET_BB_MANIFEST = 16  # Ground-only: blank the raw SD flight index
+    BB_DOWNLOAD = 17       # Ground-only: fetch one 512 B SD block (tag 80 data)
 
 
 # ============================================================================
@@ -307,6 +312,7 @@ class RxType(IntEnum):
     eSpektrum2048Rx = 3
     eCRSFRx = 4          # CRSF/ExpressLRS
     eUnknownRx = 5
+    eFutabaSBus8Rx = 6   # SBus wire format, first 8 channels only
 
 
 # ============================================================================
@@ -616,10 +622,14 @@ class Config1Bits(IntFlag):
     eYawClamp = 0x80              # bit 7 — MR only: clamp yaw differential to throttle headroom
     eEnforceDriveSymmetry = eYawClamp  # legacy .af token — do not re-use
 
-    # bit 6 — FREE (was Test WP mission, folded into emulation 2026-09-23:
-    #   F.Emulation implies the 4-WP test mission). eTestMission kept as an
-    #   alias so legacy .af files still load without clobbering the bit.
-    eUnused1_6 = 0x40
+    # bit 6 — Batt I/V: battery current/voltage sensing is fitted. SET by
+    #   default; when clear the FC forces F.LowBatt false, reports 0 V and 0 A,
+    #   skips the current/voltage sampling and the voltage feedforward, so a
+    #   board with no sensors neither alarms nor divides by a floating reading.
+    #   Legacy aliases kept so older .af files still load.
+    eUseBattIV = 0x40
+    eUseBattVolts = eUseBattIV   # legacy .af token — do not re-use
+    eUnused1_6 = eUseBattIV
     eTestMission = eUnused1_6      # legacy .af token — do not re-use
 
     # bit 2 — Use Mag. When clear, magnetometer is completely out of the
@@ -629,8 +639,8 @@ class Config1Bits(IntFlag):
     eUnused1_2 = eUseMag            # legacy name
     eUsingMag = eUseMag            # legacy .af token — do not re-use
 
-    # Default Config1 = FC DEFAULT_CONFIG1 (params.c): RTHDescend|AltHoldAlarm|UseMag.
-    DEFAULT = eUseRTHDescend | eUseAltHoldAlarm | eUseMag
+    # Default Config1 = FC DEFAULT_CONFIG1 (params.c): RTHDescend|AltHoldAlarm|UseMag|BattIV.
+    DEFAULT = eUseRTHDescend | eUseAltHoldAlarm | eUseMag | eUseBattIV
 
 
 class Config2Bits(IntFlag):
@@ -841,7 +851,7 @@ class ParamIndex(IntEnum):
     NAV_PROX_ALT_M = 106       # 107
     NAV_PROX_RADIUS_M = 107    # 108
     UNUSED_109 = 108           # 109
-    UNUSED_110 = 109           # 110
+    OFFSET_HOME_DISTANCE_M = 109  # 110 — FW offset-home capture distance (m)
     UNUSED_111 = 110          # 111 — was KFBaroVar (tracked live in state.c)
     UNUSED_112 = 111         # 112 — was KFAccUVar (tracked live in state.c)
     FW_THR_RAMP_PS = 112      # 113 — FW throttle re-open slew limit (%/s)
@@ -1019,6 +1029,7 @@ RX_TYPE_NAMES = {
     RxType.eSpektrum2048Rx: "Spektrum 2048",
     RxType.eCRSFRx: "CRSF/ELRS",
     RxType.eUnknownRx: "Unknown Rx",
+    RxType.eFutabaSBus8Rx: "SBus 8ch",
 }
 
 ARMING_MODE_NAMES = {

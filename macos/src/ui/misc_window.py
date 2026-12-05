@@ -8,7 +8,7 @@ from PyQt5.QtWidgets import *
 from PyQt5.QtCore import *
 from PyQt5.QtGui import *
 
-from protocol_enums import FlightState, NavState
+from protocol_enums import FlightState, NavState, PacketTag, MiscCommand
 
 
 class _WrappedLabel(QLabel):
@@ -94,6 +94,18 @@ class MiscWindow(QMainWindow):
         anomaly_bar.addWidget(self.test_status, 1)
         layout.addLayout(anomaly_bar)
 
+        sd_bar = QHBoxLayout()
+        sd_bar.addWidget(QLabel("SD Card:"))
+        self.sd_status = QLabel("not tested")
+        sd_bar.addWidget(self.sd_status, 1)
+        sd_test_btn = QPushButton("Write & Scan…")
+        sd_test_btn.clicked.connect(self._run_sd_card_test)
+        sd_bar.addWidget(sd_test_btn)
+        sd_reset_btn = QPushButton("Reset Flight Index…")
+        sd_reset_btn.clicked.connect(self._reset_bb_manifest)
+        sd_bar.addWidget(sd_reset_btn)
+        layout.addLayout(sd_bar)
+
         self.table = QTableWidget()
         self.table.setColumnCount(3)
         self.table.setHorizontalHeaderLabels(["Time", "Tag", "Fields"])
@@ -130,6 +142,69 @@ class MiscWindow(QMainWindow):
             self.table.setCellWidget(row, 2,
                                      self._fields_label("(waiting)", "#999"))
             self._tag_row[tag] = row
+
+    def _run_sd_card_test(self):
+        parent = self.parent_window
+        if parent is None or not getattr(parent, "connected", False):
+            QMessageBox.information(self, "SD Card Test",
+                                    "Connect to the FC first (Connect button).")
+            return
+
+        ret = QMessageBox.question(
+            self, "SD Card Test",
+            "Use a SCRATCH card with no useful data.\n\n"
+            "The FC snapshots the target sector, its neighbours and the "
+            "alternate-address sectors; writes one sector with an 0xA5-seeded "
+            "byte pattern; reads the candidates to see where the write landed; "
+            "then writes "
+            "the snapshots back and verifies them.\n\n"
+            "Do not power off until the result is shown. The FC refuses the "
+            "test when armed or in flight.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ret != QMessageBox.Yes:
+            return
+
+        self.sd_status.setText("running…")
+        self.sd_status.setStyleSheet("color: #7f6000;")
+        parent.send_request(PacketTag.MISC, MiscCommand.SD_CARD_TEST, 0)
+
+    def on_sd_card_test_result(self, ok: bool):
+        if ok:
+            self.sd_status.setText("OK — write/scan/restore (see rawlog)")
+            self.sd_status.setStyleSheet("color: #155724; font-weight: bold;")
+        else:
+            self.sd_status.setText("FAILED — see rawlog for stage")
+            self.sd_status.setStyleSheet("color: #721c24; font-weight: bold;")
+
+    def _reset_bb_manifest(self):
+        parent = self.parent_window
+        if parent is None or not getattr(parent, "connected", False):
+            QMessageBox.information(self, "Reset Flight Index",
+                                    "Connect to the FC first (Connect button).")
+            return
+
+        ret = QMessageBox.question(
+            self, "Reset Flight Index",
+            "Blank both copies of the SD flight index?\n\n"
+            "Old flight extents are NOT erased, but they become unreachable "
+            "and later flights may overwrite them. The FC refuses this while "
+            "armed or logging. Do not power off until the result is shown.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ret != QMessageBox.Yes:
+            return
+
+        self.sd_status.setText("resetting index…")
+        self.sd_status.setStyleSheet("color: #7f6000;")
+        parent.send_request(PacketTag.MISC,
+                            MiscCommand.RESET_BB_MANIFEST, 0)
+
+    def on_reset_bb_manifest_result(self, ok: bool):
+        if ok:
+            self.sd_status.setText("OK — flight index reset")
+            self.sd_status.setStyleSheet("color: #155724; font-weight: bold;")
+        else:
+            self.sd_status.setText("FAILED — index unchanged (see rawlog)")
+            self.sd_status.setStyleSheet("color: #721c24; font-weight: bold;")
 
     def add_packet(self, tag: int, data: Any, direction: str):
         ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]

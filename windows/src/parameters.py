@@ -123,7 +123,7 @@ PARAMETER_DEFS: Dict[int, Parameter] = {
     106: Parameter("NavProxAltM", "Nav proximity altitude (m)"),
     107: Parameter("NavProxRadiusM", "Nav proximity radius (m)"),
     108: Parameter("Unused109", "Yaw rate loop integral gain (heading hold)"),
-    109: Parameter("Unused110", "Yaw rate loop integral limit (windup)"),
+    109: Parameter("OffsetHomeDistanceM", "FW offset-home capture distance from launch (m)"),
     110: Parameter("Unused111", "Unused -- was KFBaroVar (tracked live in state.c)"),
     111: Parameter("Unused112", "Unused -- was KFAccUVar (tracked live in state.c)"),
     112: Parameter("FWThrRampPS", "FW throttle re-open ramp (%/s)"),
@@ -160,7 +160,7 @@ PARAM_DEFAULTS: Dict[int, float] = {
     12: 0,
     13: 0,
     14: 0,
-    15: 22,
+    15: 86,
     16: 0,
     17: 9.6,
     18: 0.1,
@@ -254,7 +254,7 @@ PARAM_DEFAULTS: Dict[int, float] = {
     106: 4,
     107: 3,
     108: 0,
-    109: 0,
+    109: 100,
     110: 0,
     111: 0,
     112: 0.33,
@@ -560,7 +560,7 @@ PARAM_LIMITS: Dict[int, Tuple[float, float]] = {
     11: (0, 1),
     12: (0, 5),
     13: (0, 255),
-    14: (0, 5),
+    14: (0, 6),
     15: (0, 255),
     16: (0, 15),
     17: (3.4, 20),
@@ -655,7 +655,7 @@ PARAM_LIMITS: Dict[int, Tuple[float, float]] = {
     106: (0, 10),
     107: (0, 30),
     108: (0, 255),
-    109: (0, 255),
+    109: (20, 500),
     110: (0, 255),
     111: (0, 255),
     112: (0, 0.5),
@@ -820,4 +820,4 @@ PARAM_BOOT_REQUIRED: set = {
 # Reproduces the FC's ParamMetaDigest() over type+cls+boot+label+min+max+scale.
 # Tag 58 asked for index 0xFF answers with the FC's own digest: a mismatch means this
 # projection is stale, so regenerate it (default_val is outside the digest by design).
-PARAM_META_DIGEST: int = 0xC1C0A9C2
+PARAM_META_DIGEST: int = 0xF85EF399

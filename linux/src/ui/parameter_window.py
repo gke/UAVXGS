@@ -699,6 +699,7 @@ class ParameterWindow(QMainWindow):
         (ParamIndex.NAV_PROX_ALT_M, "Prox Alt (m)", 4),
         (ParamIndex.NAV_PROX_RADIUS_M, "Prox Radius (m)", 3),
         (ParamIndex.NAV_FENCE_RADIUS_M, "Fence Rad (m)", 200),
+        (ParamIndex.OFFSET_HOME_DISTANCE_M, "Offset Home Dist (m)", 100),
         (ParamIndex.DESCENT_DELAY_S, "Land Delay (s)", 15),
         (ParamIndex.MAX_DESCENT_RATE_MP_S, "Descent Shape (m/s)", 3),
         (ParamIndex.MAX_CLIMB_RATE_MP_S, "Climb Shape (m/s)", 3),
@@ -1432,21 +1433,40 @@ class ParameterWindow(QMainWindow):
         pass
     
     def on_param_commit_ack(self, ok):
-        """Handle the tag-72 flash-commit ACK from the FC.
+        """Handle the tag-77 flash-commit ACK from the FC.
 
-        ok=True  — config confirmed written to flash; the GCS now sends the
-                   reboot command (tag 78), so the widget returns to the waiting
-                   state; the deferred post-reboot tag-71 verification then
-                   confirms the flash load.
+        ok=True  — THE ACK IS THE VERIFIED TRUTH: the FC only returns it after
+                   erase + program + byte-for-byte read-back confirmed the whole
+                   ConfigStruct (params and the tag-75 airframe name ride the
+                   same write). This is terminal success: go GREEN and release
+                   every interlock here. The reboot that follows is the FC
+                   restarting with the config it has already proven, so it must
+                   NOT be a precondition of GREEN — the USB device re-enumerates
+                   on that reboot, the link drops, and the GCS never reopens a
+                   port on its own, so a post-reboot tag-71 readback cannot be
+                   what confirms a commit. Requiring it reddened every successful
+                   commit 25 s later when the reconnect watchdog fired.
         ok=False — commit was NOT persisted (write/erase failed, or FC is in
                    flight). The FC does NOT reboot. Un-arm the deferred verify,
                    reset the button and show the failure loudly.
         """
         if ok:
-            self._log("  ✅ Commit ACK — config confirmed in flash; waiting for FC reboot...")
-            self.status_label.setText(
-                "✅ Saved to flash — waiting for the FC to reboot and confirm…")
-            self.status_label.setStyleSheet("color: #f39c12;")
+            self._log("  ✅ Commit ACK — config confirmed in flash (erase+program+read-back)")
+            self.status_label.setText("✅ Saved to flash — FC confirmed the write")
+            self.status_label.setStyleSheet("color: #27ae60;")
+            self._set_commit_state('confirmed')
+            if self._reconnect_watchdog_timer is not None:
+                self._reconnect_watchdog_timer.stop()
+                self._reconnect_watchdog_timer = None
+            if self.parent_window:
+                self.parent_window._pending_param_verification = False
+                self.parent_window._armed_boot_verify = False
+            self._verify_mode = False
+            self._expecting_param_packet = False
+            self._write_timestamp = 0
+            self._write_in_progress = False
+            self._flash_write_pending = False
+            self._drain_queued_apply()
             return
 
         self._log("  ❌ Commit ACK NACK — params were NOT saved to flash!")
@@ -4154,8 +4174,12 @@ class ParameterWindow(QMainWindow):
         config1_bits = [
             ("Ext Mag", 0), ("Autoland", 1), ("Use Mag", 2),
             ("Emulation", 3, True, "Emulation disabled — commissioning is real flight only."),
-            ("AH Alarm", 4), ("GPS Alt", 5),
-            ("Unused 1-6", 6, True), ("Yaw Clamp", 7),
+            ("AH Alarm", 4), ("Offset Home", 5),
+            ("Batt I/V", 6, False,
+             "Batt I/V — battery current and voltage sensors fitted. When clear, "
+             "the FC forces the low-battery alarm false, reports 0 V and 0 A, "
+             "and skips the voltage feedforward."),
+            ("Yaw Clamp", 7),
         ]
         for i, item in enumerate(config1_bits):
             name, bit = item[0], item[1]
@@ -4167,9 +4191,11 @@ class ParameterWindow(QMainWindow):
             if bit == 2:
                 cb.setToolTip("Use Mag — when clear, magnetometer is completely ignored "
                               "(no fusion, no calibration/preflight mag requirement).")
+            elif tip and not unused:
+                cb.setToolTip(tip)
             if unused:
                 cb.setEnabled(False)
-                cb.setToolTip(tip if tip else "Unused — free config bit (Config1 bit 6). Emulation now implies the 4-WP test mission.")
+                cb.setToolTip(tip if tip else "Unused — free config bit.")
             layout.addWidget(cb, i // 2, (i % 2) + 1)
             self.config1_checks.append(cb)
 
@@ -5473,7 +5499,7 @@ class ParameterWindow(QMainWindow):
         # DEFAULT_CONFIG1 in params.c; Config2 = Batt Comp + Have GPS + Nav Beep,
         # mirroring DEFAULT_CONFIG2. A GPS-less airframe clears Have GPS as a
         # conscious act.
-        self._set_config_default(ParamIndex.CONFIG1_BITS, int(Config1Bits.eUseRTHDescend | Config1Bits.eUseAltHoldAlarm | Config1Bits.eUseMag))
+        self._set_config_default(ParamIndex.CONFIG1_BITS, int(Config1Bits.eUseRTHDescend | Config1Bits.eUseAltHoldAlarm | Config1Bits.eUseMag | Config1Bits.eUseBattIV))
         self._set_config_default(ParamIndex.CONFIG2_BITS, int(Config2Bits.eUseBatteryComp | Config2Bits.eUseGPS | Config2Bits.eUseNavBeep))
         
         self.update_config_display()
@@ -5706,22 +5732,20 @@ class ParameterWindow(QMainWindow):
         self._reconnect_watchdog_timer.start(25000)
 
     def _reconnect_watchdog_timeout(self):
-        """The FC never reconnected (no flight packet) after a commit+reboot.
+        """The commit produced no tag-77 ACK within the watchdog window.
 
-        The deferred post-reboot verification is keyed on the first flight
-        packet seen AFTER the reboot was observed, so a silent FC leaves
-        `_pending_param_verification` True and the commit interlock latched —
-        every later Apply & Reboot is dropped at the interlock check. Release
-        the latches loudly so the user can reconnect / re-verify rather than
-        being silently frozen out.
+        With the ACK now terminal, this can only fire when the FC never ACKed
+        the commit at all — nothing was written to flash, no reboot happened.
+        Release the latches loudly so the operator can retry rather than being
+        silently frozen out of every later Apply & Reboot.
         """
         self._reconnect_watchdog_timer = None
         if self.parent_window and getattr(self.parent_window, '_pending_param_verification', False):
             self.parent_window._pending_param_verification = False
             self.parent_window._armed_boot_verify = False
         if self._write_in_progress or self._flash_write_pending:
-            self._log("⚠️ FC did not reconnect after commit+reboot — releasing commit interlock (verify flash manually)")
-            self.status_label.setText("⚠️ No reconnect after commit — release interlock; verify flash load manually")
+            self._log("⚠️ No commit ACK from the FC — nothing was written to flash; safe to retry")
+            self.status_label.setText("⚠️ No commit ACK — flash NOT written; retry Commit")
             self.status_label.setStyleSheet("color: #e74c3c;")
             self._set_commit_state('pending')
             self._write_in_progress = False

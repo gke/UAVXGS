@@ -14,6 +14,12 @@ import struct
 from protocol_constants import *
 from protocol_enums import MagFailReason
 
+# ThrottleRuleEnum in UAVXArmQ/src/control.h — keep in sync.
+THROTTLE_RULE_NAMES = (
+    "OFF", "PASSTHRU", "MC_LAND_HOLD", "MC_FLOOR", "FW_CUT",
+    "FW_REOPEN", "FW_OPEN", "SOAR_SUPPRESSED", "DIRECT",
+)
+
 
 def extract_byte(data: bytes, offset: int) -> int:
     """Extract a byte from buffer"""
@@ -157,6 +163,13 @@ class FlightData:
     acc_fb: float = 0.0
     acc_du: float = 0.0
     desired_throttle: float = 0.0
+    # Conditioned throttle from Tag 83 (ConditionThrottle). 0/default means
+    # "not received yet" — Main falls back to desired_throttle in that case.
+    throttle_cmd: float = 0.0
+    throttle_rule: int = 0
+    throttle_cut_open: bool = False
+    stick_throttle: float = 0.0
+    af_type_category: int = 0
     desired_roll: float = 0.0
     desired_pitch: float = 0.0
     desired_yaw: float = 0.0
@@ -251,6 +264,21 @@ class ExecTimeData:
     imu_rej_free_fall: int = 0
     imu_rej_gyro_slew: int = 0
     imu_rej_acc_slew: int = 0
+    # Telemetry-link receive health, appended at offset 50 (FC builds from
+    # 2026-12-03 onward; an older FC sends 50 bytes and these stay 0).
+    # rx_bytes counts every byte the FC took off the host->MCU direction,
+    # so comparing it with the GCS's own tx byte count settles whether a
+    # vanished command was lost in transport or mis-parsed on the MCU.
+    # usb_rx_drops counts bytes the USB receive ring threw away because it
+    # was full - the only silent-loss path on that direction.
+    # rx_len_errors counts parser restarts (a mid-packet overrun, SOH/EOT
+    # arriving where neither belongs). param_img_len_errors counts tag-77
+    # images that arrived with the wrong declared length (extra bytes, not
+    # lost bytes) - each still ACKs, with ok=false.
+    rx_bytes: int = 0
+    usb_rx_drops: int = 0
+    rx_len_errors: int = 0
+    param_img_len_errors: int = 0
 
 
 @dataclass
@@ -646,6 +674,27 @@ class DiagAxisData:
     acc_confidence: float = 0.0
 
 
+@dataclass
+class ThrottleData:
+    """Tag 83 — one row of ConditionThrottle's decision.
+
+    desired_throttle is the demand fed into ConditionThrottle; throttle_cmd is
+    what it actually released to the mixer. The rule enum follows
+    ThrottleRuleEnum in control.h: 0 off, 1 passthru, 2 MC landing hold,
+    3 MC floor, 4 FW cut, 5 FW reopen, 6 FW open, 7 soar suppressed,
+    8 direct. throttle_cut_open is the FW/MC cut-reopen latch.
+    """
+    time_ms: int = 0
+    flight_state: int = 0
+    throttle_rule: int = 0
+    af_type_category: int = 0
+    throttle_cut_open: bool = False
+    throttle_cmd: float = 0.0
+    desired_throttle: float = 0.0
+    alt_comp: float = 0.0
+    stick_throttle: float = 0.0
+
+
 def parse_flight_packet(data: bytes, voltage_trim: float = 1.0) -> Optional[FlightData]:
     """
     Parse UAVXFlightPacket (Tag=13) — f16 telemetry format
@@ -772,6 +821,33 @@ def parse_flight_packet(data: bytes, voltage_trim: float = 1.0) -> Optional[Flig
 
     return f
 
+
+def parse_throttle_packet(data: bytes) -> Optional[ThrottleData]:
+    """Parse UAVXThrottlePacket (Tag=83) — telem.c SendThrottlePacket().
+
+    Body (15 bytes, little-endian):
+      [0] State u8                  [1] ThrottleRule u8
+      [2] AFTypeCategory u8         [3] ThrottleCutOpen u8
+      [4-5] ThrottleCmd f16         [6-7] DesiredThrottle f16
+      [8-9] AltHoldThrComp f16      [10-11] StickThrottle f16
+      [12-14] mSClock int24
+    Fractions are 0..1. This is a new tag, so Tag 13 logs are unaffected.
+    """
+    if len(data) < 15:
+        return None
+
+    t = ThrottleData()
+    t.flight_state = extract_byte(data, 0)
+    t.throttle_rule = extract_byte(data, 1)
+    t.af_type_category = extract_byte(data, 2)
+    t.throttle_cut_open = extract_byte(data, 3) != 0
+    t.throttle_cmd = extract_half(data, 4)
+    t.desired_throttle = extract_half(data, 6)
+    t.alt_comp = extract_half(data, 8)
+    t.stick_throttle = extract_half(data, 10)
+    t.time_ms = extract_int24(data, 12)
+
+    return t
 
 
 def parse_nav_packet(data: bytes) -> Optional[FlightData]:
@@ -1180,7 +1256,7 @@ def parse_state_packet(data: bytes) -> Optional[StateData]:
 
 def parse_link_stats(data: bytes) -> LinkStatsData:
     """Parse UAVXLinkStatsPacket (Tag=69)
-    Body: lq(1) + snr(1) + rssi(2) + signalLosses(2) + failsafes(2) = 8 bytes
+    Body: lq(1) + snr(i8) + rssi(i16) + signalLosses(2) + failsafes(2) = 8 bytes
     Extended: + rx_type(1) + usart1_sr(2) = 11 bytes
     """
     if len(data) < 8:
@@ -1188,8 +1264,8 @@ def parse_link_stats(data: bytes) -> LinkStatsData:
 
     f = LinkStatsData()
     f.uplink_lq = extract_byte(data, 0)
-    f.uplink_snr = extract_byte(data, 1)
-    f.uplink_rssi = extract_short(data, 2)
+    f.uplink_snr = extract_signed_byte(data, 1)
+    f.uplink_rssi = extract_signed_short(data, 2)
     f.rc_signal_losses = extract_short(data, 4)
     f.rc_failsafes = extract_short(data, 6)
     if len(data) >= 9:
@@ -1204,7 +1280,8 @@ def parse_ack_packet(data: bytes) -> Optional[dict]:
     """
     Parse UAVXAckPacket (Tag=51)
     Based on telem.c SendAckPacket()
-    Body: ackTag(1) + reason(1) = 2 bytes
+    Body: ackTag(1) + reason(1) = 2 bytes.
+    255 is success; 0 is generic failure; 1..3 are blackbox download refusals.
     """
     if len(data) < 2:
         return None
@@ -1214,9 +1291,9 @@ def parse_ack_packet(data: bytes) -> Optional[dict]:
 
     result = {
         'ack_tag': tag,
-        'ack_success': reason != 0,
+        'ack_success': reason == 255,
         'ack_reason': reason,
-        'ack_text': 'ACK' if reason != 0 else 'NACK'
+        'ack_text': 'ACK' if reason == 255 else 'NACK'
     }
     return result
 
@@ -1281,7 +1358,9 @@ def parse_execution_time(data: bytes) -> Optional[ExecTimeData]:
           + rateSlewMax rad/s f32x3(12) + accSlewMax m/s^2 f32x3(12)
           + reject-class counters i16x4(8): busWedge, freeFall, gyroSlew,
             accelSlew (cumulative, sum == imuRejectCount)
-          = 50 bytes
+          + rxBytes u32(4) + usbRxDrops u32(4) + rxLenErrors u16(2)
+          + paramImgLenErrors u16(2)                      [v2]
+          = 62 bytes (50 before the v2 RX-health block)
     The offset-12 hole was the retired WDT fail-point mark. It is left in place
     rather than closed up so the packet stays 50 bytes: an older GCS still
     parses this packet whole instead of failing its length check and losing the
@@ -1312,6 +1391,11 @@ def parse_execution_time(data: bytes) -> Optional[ExecTimeData]:
     f.imu_rej_free_fall = extract_short(data, 44)
     f.imu_rej_gyro_slew = extract_short(data, 46)
     f.imu_rej_acc_slew = extract_short(data, 48)
+    if len(data) >= 62:
+        f.rx_bytes = extract_int32(data, 50)
+        f.usb_rx_drops = extract_int32(data, 54)
+        f.rx_len_errors = extract_short(data, 58)
+        f.param_img_len_errors = extract_short(data, 60)
     return f
 
 
@@ -1916,5 +2000,7 @@ def parse_packet(data: bytes, voltage_trim: float = 1.0) -> Tuple[Optional[objec
             return parse_gps_detail_packet(body), tag
         case 82:
             return parse_diag_axis_packet(body), tag
+        case 83:
+            return parse_throttle_packet(body), tag
         case _:
             return body, tag

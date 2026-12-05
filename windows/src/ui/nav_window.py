@@ -855,8 +855,19 @@ class NavWindow(QMainWindow):
         self.map_zoom = max(3, min(20, self.map_zoom + delta))
         self.update_map()
 
+    def _batt_sensors(self):
+        """Delegate Batt I/V display gating to the main window; unknown = show."""
+        mw = self.parent()
+        fn = getattr(mw, 'batt_sensors', None)
+        if fn is not None:
+            return fn()
+        fb = getattr(getattr(mw, 'flight_data', None), 'flag_bits', [])
+        have_iv = bool(fb[87]) if len(fb) > 87 else True
+        return have_iv, have_iv
+
     def update_from_telemetry(self):
         self._update_gps_detail()
+        have_iv, have_curr = self._batt_sensors()
         if self.parent() and hasattr(self.parent(), 'flight_data'):
             flight_data = self.parent().flight_data
             if flight_data:
@@ -889,18 +900,23 @@ class NavWindow(QMainWindow):
 
                 batt_v = getattr(flight_data, 'battery_volts', 0)
                 if self._nav_batt_volts is not None:
-                    self._nav_batt_volts.setText(f"{batt_v:.2f}")
+                    self._nav_batt_volts.setText(f"{batt_v:.2f}" if have_iv else "n/a")
                     self._nav_batt_volts.setStyleSheet("color: orange;" if orange else "")
 
-                set_lbl("_nav_batt_current", getattr(flight_data, 'battery_current', 0), "{:.2f}")
+                if self._nav_batt_current is not None:
+                    self._nav_batt_current.setText(
+                        f"{getattr(flight_data, 'battery_current', 0):.2f}"
+                        if have_curr else "n/a")
 
             batt_mah = getattr(flight_data, 'battery_charge', 0)
             if self._nav_batt_mah is not None:
-                self._nav_batt_mah.setText(f"{batt_mah:.0f}")
+                self._nav_batt_mah.setText(f"{batt_mah:.0f}" if have_curr else "n/a")
                 self._nav_batt_mah.setStyleSheet("color: orange;" if orange else "")
             rem_sec = getattr(flight_data, 'battery_time_remaining_sec', 0)
             if self._nav_batt_remain is not None:
-                if rem_sec > 0:
+                if not have_curr:
+                    self._nav_batt_remain.setText("n/a")
+                elif rem_sec > 0:
                     self._nav_batt_remain.setText(f"{rem_sec//60}:{rem_sec%60:02d}")
                 else:
                     self._nav_batt_remain.setText("--:--")
