@@ -11,6 +11,7 @@ from typing import Optional, Dict, List, Tuple
 import time
 import math
 import re
+import tempfile
 
 
 from PyQt5.QtWidgets import *
@@ -3205,12 +3206,42 @@ class ParameterWindow(QMainWindow):
         self.status_label.setStyleSheet("color: #3498db;")
         self.update_config_display()
 
+    def _sim_temp_af_path(self, af_path):
+        """Temp .af overlaying current widget values on the loaded file.
+
+        The robustness sim reads a file, so staged edits were invisible
+        until Save+Load repointed _current_airframe_path (a 120/60 max-rate
+        edit still simmed the old 90/45 snapshot). Parse the loaded file,
+        overlay _raw_float_values() and the widget PHYS inputs (as Save
+        does), writes a temp .af; _on_sim_finished unlinks it. Falls back
+        to the disk file on any failure.
+        """
+        try:
+            name, vals, meta = af_module.parse_af_file(af_path)
+            raw_vals = self._raw_float_values()
+            vals.update({i: raw_vals[i] for i in range(self.MAX_PARAMS)})
+            meta = dict(meta or {})
+            phys = self._phys_to_metadata(include_derived=False)
+            if phys:
+                meta.update(phys)
+            text = af_module.format_af(name, vals, metadata=meta)
+            prefix = "uavx_sim_" + os.path.splitext(os.path.basename(af_path))[0] + "_"
+            fd, tmp = tempfile.mkstemp(prefix=prefix, suffix=".af")
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+            self._sim_temp_path = tmp
+            return tmp
+        except Exception:
+            return af_path
+
     def run_robustness_sim(self):
         """Run the robustness simulator for the currently selected airframe.
 
         Spawns a background thread (the sim is pure-Python) and posts the
         result back to the UI via QTimer. Uses tests/test_robustness_sim.py.
         """
+        if self._sim_busy:
+            return
         af_path = getattr(self, '_current_airframe_path', None)
         if not af_path or not os.path.exists(af_path):
             af_path = os.path.join(self._generic_dir, 'Quad.af')
@@ -3220,12 +3251,15 @@ class ParameterWindow(QMainWindow):
                 "Run 'Compute' first or load an airframe from the pulldown.")
             return
 
+        display_name = os.path.basename(af_path)
+        af_path = self._sim_temp_af_path(af_path)
+
         btn = getattr(self, '_sim_btn', None)
         if btn is not None:
             btn.setEnabled(False)
         self._set_sim_button_state('running')
         self._sim_busy = True
-        self.status_label.setText(f"Running robustness sim for {os.path.basename(af_path)} ...")
+        self.status_label.setText(f"Running robustness sim for {display_name} ...")
         self.status_label.setStyleSheet("color: #8e44ad;")
 
         import threading
@@ -3245,6 +3279,13 @@ class ParameterWindow(QMainWindow):
         t.start()
 
     def _on_sim_finished(self, all_pass, lines, summary, manual):
+        tmp = getattr(self, '_sim_temp_path', None)
+        self._sim_temp_path = None
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         self._sim_busy = False
         self._set_sim_button_state('pass' if all_pass else 'fail')
         mark = "OK" if all_pass else "FAIL"
@@ -3304,9 +3345,11 @@ class ParameterWindow(QMainWindow):
             af_path = os.path.join(self._generic_dir, 'Quad.af')
         if not os.path.exists(af_path):
             return
+        display_name = os.path.basename(af_path)
+        af_path = self._sim_temp_af_path(af_path)
         self._sim_busy = True
         self._set_sim_button_state('running')
-        self.status_label.setText(f"Robustness check: {os.path.basename(af_path)} ...")
+        self.status_label.setText(f"Robustness check: {display_name} ...")
         self.status_label.setStyleSheet("color: #8e44ad;")
 
         import threading
@@ -4172,7 +4215,11 @@ class ParameterWindow(QMainWindow):
 
         self.config1_checks = []
         config1_bits = [
-            ("Ext Mag", 0), ("Autoland", 1), ("Use Mag", 2),
+            ("Unused 1-0", 0, True,
+             "Unused — free config bit (Config1 bit 0), was Ext Mag / Mag Invert. "
+             "The FC derives external-mag selection from the probe socket "
+             "(eMag2Sel) and assumes an arrow-forward GPS/mag unit; no setting needed."),
+            ("Autoland", 1), ("Use Mag", 2),
             ("Emulation", 3, True, "Emulation disabled — commissioning is real flight only."),
             ("AH Alarm", 4), ("Offset Home", 5),
             ("Batt I/V", 6, False,

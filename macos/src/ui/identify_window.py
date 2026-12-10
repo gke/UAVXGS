@@ -57,7 +57,9 @@ _SUMMARY_GROUPS = (
         ("I-attributable D RMS", "d_int_e_rms", True, "f"),
         ("Total D RMS", "d_total_rms", True, "f"),
         ("Limit hits", "int_e_limit_hits", True, "n"),
+        ("Limit occupancy", "int_e_limit_occ", True, "f"),
         ("Resets", "int_e_resets", True, "n"),
+        ("Loop samples", "alt_n", False, "n"),
     )),
     ("Magnetometer", (
         ("Filtered innovation RMS", "mag_innov_rms", False, "f"),
@@ -232,7 +234,7 @@ class IdentifyWindow(QMainWindow):
             lay.addWidget(group)
 
         self.summary_status = QLabel(
-            "waiting for the v4 summary on tag 57")
+            "waiting for the summary on tag 57")
         self.summary_status.setStyleSheet("color: #888; font-size: 12px;")
         lay.addWidget(self.summary_status)
 
@@ -382,7 +384,7 @@ class IdentifyWindow(QMainWindow):
                 self.status.setText("waiting for the FC identify block on tag 57")
                 self.status.setStyleSheet("color: #888; font-size: 12px;")
                 self.summary_status.setText(
-                    "waiting for the v4 summary on tag 57")
+                    "waiting for the summary on tag 57")
                 self.summary_status.setStyleSheet(
                     "color: #888; font-size: 12px;")
                 return
@@ -454,7 +456,7 @@ class IdentifyWindow(QMainWindow):
     def _refresh_summary(self, tune):
         if not getattr(tune, "has_summary", False):
             self._clear_summary()
-            self.summary_status.setText("waiting for the v4 summary on tag 57")
+            self.summary_status.setText("waiting for the summary on tag 57")
             self.summary_status.setStyleSheet("color: #888; font-size: 12px;")
             return
 

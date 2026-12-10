@@ -18,7 +18,7 @@ from PyQt5.QtGui import *
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from protocol_enums import PacketTag
+from protocol_enums import PacketTag, ParamIndex
 from protocol_constants import NAV_STATE_NAMES
 from packet_parser import OriginData
 from models.waypoint import Waypoint, WP_ACTION_VALUES, WP_ACTIONS
@@ -1423,11 +1423,62 @@ class NavWindow(QMainWindow):
         self.update_map()
         self.status_label.setText(f"Read {len(self.waypoints)} waypoints from UAVX")
 
+    def _reachability_warnings(self):
+        """Warn-only: legs whose required climb rate (dAlt over leg time
+        at WP velocity) exceeds the MAX_CLIMB_RATE_MP_S shaping rate.
+        Home altitude is 100.0, matching OriginAltitude in write_to_uavx."""
+        parent = self.parent()
+        pw = getattr(parent, "param_window", None) if parent else None
+        climb = None
+        if pw is not None:
+            widget = pw.param_widget(ParamIndex.MAX_CLIMB_RATE_MP_S)
+            if widget is not None:
+                climb = float(widget.value())
+        if not climb or climb <= 0:
+            return []
+        warnings = []
+        try:
+            prev_lat = float(self.home_lat.text())
+            prev_lon = float(self.home_lon.text())
+        except ValueError:
+            prev_lat = prev_lon = 0.0
+        prev_alt = 100.0
+        for wp in self.waypoints:
+            dalt = wp.alt - prev_alt
+            if dalt > 0 and wp.velocity and wp.velocity > 0:
+                p1 = math.radians(prev_lat)
+                p2 = math.radians(wp.lat)
+                a = (math.sin((p2 - p1) / 2) ** 2
+                     + math.cos(p1) * math.cos(p2)
+                     * math.sin(math.radians(wp.lon - prev_lon) / 2) ** 2)
+                dist = 6371000.0 * 2 * math.asin(min(1.0, math.sqrt(a)))
+                leg_t = dist / wp.velocity if dist > 0 else 0.0
+                req = dalt / leg_t if leg_t > 0 else float("inf")
+                if req > climb:
+                    req_s = f"{req:.1f} m/s" if leg_t > 0 else "climb in place"
+                    warnings.append(
+                        f"WP{wp.index}: climb {dalt:.0f} m needs {req_s}, "
+                        f"Climb Shape is {climb:.1f} m/s")
+            prev_lat, prev_lon, prev_alt = wp.lat, wp.lon, wp.alt
+        return warnings
+
     def write_to_uavx(self):
         parent = self.parent()
         if not parent or not hasattr(parent, 'send_raw_packet'):
             QMessageBox.warning(self, "Error", "Not connected")
             return
+
+        warnings = self._reachability_warnings()
+        if warnings:
+            reply = QMessageBox.question(
+                self, "Reachability warning",
+                "These legs need more climb than Climb Shape allows:\n"
+                + "\n".join(warnings)
+                + "\n\nWrite anyway? (The FC will clamp at the reachable"
+                  " altitude.)",
+                QMessageBox.Yes | QMessageBox.No)
+            if reply != QMessageBox.Yes:
+                return
 
         n = len(self.waypoints)
         self.status_label.setText(f"Writing {n} waypoints to UAVX...")

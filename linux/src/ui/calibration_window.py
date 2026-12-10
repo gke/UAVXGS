@@ -22,12 +22,8 @@ from protocol_enums import PacketTag, MiscCommand, Config1Bits, ParamIndex
 from packet_parser import *
 from core.data_manager import data_manager
 from core.console import console
-from orientation_solver import classify as ori_classify, next_knobs as ori_next_knobs
 
-ORI_PROBE_TIMEOUT_TICKS = 150  # 15 s to complete the maneuver
 RAD_TO_DEG = 57.29578          # display edge only: FC angles/rates are radians
-DEG_TO_RAD = math.pi / 180.0
-ORI_TRIP_ANGLE_RAD = 30.0 * DEG_TO_RAD  # probe trip threshold, FC units
 GRAVITY_MPS_S = 9.80665        # FC publishes accel as m/s^2 (misctypes.h)
 MAG_ABSENT_CONFIRM_REPORTS = 3  # consecutive absent flag reports before retiring the mag tab
 
@@ -84,12 +80,6 @@ class CalibrationWindow(QMainWindow):
         self.rc_calibrating = False
         self.rc_samples = {}
 
-        # Sensor orientation probe state
-        self._ori_observations = {}   # probe key -> (channel/axis, sign)
-        self._ori_pending = None      # probe key being captured
-        self._ori_ticks = 0           # ticks elapsed in current capture
-        self._ori_heading0 = None     # heading when yaw probe started
-        
         self.setup_ui()
         self.setup_connections()
         
@@ -146,11 +136,7 @@ class CalibrationWindow(QMainWindow):
         self.mag_tab = self._create_mag_tab()
         self.tab_widget.addTab(self.mag_tab, "Magnetometer")
 
-        # Tab 3: Sensor Orientation (porting aid)
-        self.ori_tab = self._create_orientation_tab()
-        self.tab_widget.addTab(self.ori_tab, "Orientation")
-
-        # Tab 4: RC Calibration
+        # Tab 3: RC Calibration
         self.rc_tab = self._create_rc_tab()
         self.tab_widget.addTab(self.rc_tab, "RC")
         
@@ -448,214 +434,6 @@ class CalibrationWindow(QMainWindow):
         
         return tab
     
-    def _create_orientation_tab(self):
-        """Create sensor orientation porting tab (see wiki report section 8)"""
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-
-        info = QLabel(
-            "Sensor Orientation Porting\n"
-            "Determines SensorQuadrant / SensorFlip for a new target board.\n"
-            "With the board level and still, run each probe while the FC is "
-            "disarmed.\nEach probe trips when its angle (heading for yaw) "
-            "moves past 30 deg; hold until it trips."
-        )
-        info.setStyleSheet("color: #555; padding: 5px; border: 1px solid #ddd; border-radius: 4px;")
-        info.setWordWrap(True)
-        layout.addWidget(info)
-
-        # Currently-flashed orientation (from calibration packet tag 62)
-        cur_group = QGroupBox("Currently Flashed (from FC)")
-        cur_layout = QGridLayout()
-        self.ori_cur_imu_q = QLabel("--")
-        self.ori_cur_flip = QLabel("--")
-        for row, (name, lbl) in enumerate([
-                ("Sensor Quadrant", self.ori_cur_imu_q),
-                ("Sensor Flip", self.ori_cur_flip)]):
-            cur_layout.addWidget(QLabel(name), row, 0)
-            lbl.setStyleSheet("font-weight: bold;")
-            cur_layout.addWidget(lbl, row, 1)
-        cur_group.setLayout(cur_layout)
-        layout.addWidget(cur_group)
-
-        self.ori_live = QLabel("angles: p --  r --  h --")
-        self.ori_live.setStyleSheet(
-            "color: #888; font-family: Monospace; padding: 2px;")
-        layout.addWidget(self.ori_live)
-
-        # Probe buttons + observations
-        probe_group = QGroupBox("Probes (board level, disarmed)")
-        probe_layout = QGridLayout()
-
-        self.ori_probe_btns = {}
-        self.ori_obs_lbls = {}
-        for row, (key, label) in enumerate([
-                ("yaw", "Yaw Right"), ("pitch", "Pitch Up"),
-                ("roll", "Roll Right")]):
-            btn = QPushButton(label)
-            btn.clicked.connect(lambda _, k=key: self._start_ori_probe(k))
-            probe_layout.addWidget(btn, row, 0)
-            self.ori_probe_btns[key] = btn
-
-            obs = QLabel("not run")
-            obs.setStyleSheet("color: #777;")
-            probe_layout.addWidget(obs, row, 1)
-            self.ori_obs_lbls[key] = obs
-
-        self.ori_reset_btn = QPushButton("Clear Probes")
-        self.ori_reset_btn.clicked.connect(self._reset_ori_probes)
-        probe_layout.addWidget(self.ori_reset_btn, 3, 0)
-
-        probe_group.setLayout(probe_layout)
-        layout.addWidget(probe_group)
-
-        # Verdict
-        verdict_group = QGroupBox("Result")
-        verdict_layout = QVBoxLayout()
-        self.ori_verdict = QLabel("Run all three probes.")
-        self.ori_verdict.setWordWrap(True)
-        self.ori_verdict.setStyleSheet("font-weight: bold; padding: 4px;")
-        verdict_layout.addWidget(self.ori_verdict)
-
-        self.ori_inc_lines = QLabel("")
-        self.ori_inc_lines.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.ori_inc_lines.setFont(QFont("Monospace"))
-        verdict_layout.addWidget(self.ori_inc_lines)
-        verdict_group.setLayout(verdict_layout)
-        layout.addWidget(verdict_group)
-
-        layout.addStretch()
-        return tab
-
-    def _start_ori_probe(self, key):
-        """Begin capture for one probe maneuver"""
-        if self._ori_pending is not None:
-            return
-        self._ori_pending = key
-        self._ori_ticks = 0
-        self.ori_probe_btns[key].setText("capturing...")
-
-    def _end_ori_probe(self, key):
-        self.ori_probe_btns[key].setText(
-            dict(yaw="Yaw Right", pitch="Pitch Up",
-                 roll="Roll Right")[key])
-        self._ori_pending = None
-        self._ori_ticks = 0
-
-    def _record_ori_obs(self, key, channel, sign):
-        """Store one observation, refresh its label, evaluate when complete"""
-        # channel follows the solver encoding: 'rate_yaw' for spin probes,
-        # bare 'pitch'/'roll' for tilt probes
-        names = {'pitch': 'pitch', 'roll': 'roll', 'yaw': 'yaw',
-                 'rate_pitch': 'pitch', 'rate_roll': 'roll',
-                 'rate_yaw': 'yaw'}
-        self._ori_observations[key] = (channel, sign)
-        lbl = self.ori_obs_lbls[key]
-        lbl.setText("%s %s" % (names[channel], '+' if sign > 0 else '-'))
-        lbl.setStyleSheet("color: #27ae60; font-weight: bold;")
-        if set(self._ori_observations) == {'yaw', 'pitch', 'roll'}:
-            self._evaluate_ori_probes()
-
-    def _reset_ori_probes(self):
-        self._ori_observations = {}
-        self._ori_pending = None
-        self._ori_ticks = 0
-        for key in self.ori_probe_btns:
-            self.ori_probe_btns[key].setText(
-                dict(yaw="Yaw Right", pitch="Pitch Up",
-                     roll="Roll Right")[key])
-            self.ori_obs_lbls[key].setText("not run")
-            self.ori_obs_lbls[key].setStyleSheet("color: #777;")
-        self.ori_verdict.setText("Run all three probes.")
-        self.ori_inc_lines.setText("")
-
-    def _evaluate_ori_probes(self):
-        """Classify observations against currently-flashed orientation"""
-        cal_data = data_manager.get_calibration_data() or {}
-        q_cur = cal_data.get('sensor_quadrant')
-        flip_cur = cal_data.get('sensor_flip')
-        if q_cur is None or flip_cur is None:
-            self.ori_verdict.setText(
-                "FC firmware does not stream orientation "
-                "(legacy calibration packet).")
-            return
-
-        result = ori_classify(self._ori_observations['yaw'],
-                              self._ori_observations['pitch'],
-                              self._ori_observations['roll'])
-        q_new, flip_new, note = ori_next_knobs(result, q_cur, flip_cur)
-
-        if result['status'] == 'pass':
-            verdict = ("Orientation verified - matches flashed "
-                       "Q=%d flip=%s." % (q_cur, flip_cur))
-        elif q_new == q_cur and flip_new == flip_cur:
-            verdict = note
-        else:
-            verdict = ("%s\nSuggested change from flashed values: "
-                       "SensorQuadrant %d -> %d, SensorFlip %s -> %s"
-                       % (note, q_cur, q_new, flip_cur, flip_new))
-        self.ori_verdict.setText(verdict)
-
-        quad_names = {0: 'CW0_DEG', 1: 'CW90_DEG', 2: 'CW180_DEG',
-                      3: 'CW270_DEG'}
-        self.ori_inc_lines.setText(
-            "const uint8 SensorQuadrant = %d; // %s\n"
-            "const boolean SensorFlip = %s;" % (
-                q_new, quad_names[q_new],
-                'true' if flip_new else 'false'))
-
-    def _orientation_tick(self, cal_data, flight_data):
-        """10 Hz tick: refresh current-values labels and capture probes"""
-        if cal_data and 'sensor_quadrant' in cal_data:
-            self.ori_cur_imu_q.setText(str(cal_data['sensor_quadrant']))
-            self.ori_cur_flip.setText(
-                'true' if cal_data['sensor_flip'] else 'false')
-        elif cal_data:
-            self.ori_cur_imu_q.setText("legacy FW")
-
-        if self._ori_pending is None or not flight_data:
-            return
-
-        # FC-native radians end to end; degrees appear only in the readout
-        ap = flight_data.angle_pitch
-        ar = flight_data.angle_roll
-        hd = flight_data.heading
-
-        # live readout: shows exactly what the GCS is receiving
-        self.ori_live.setText("angles: p %+.1f  r %+.1f  h %.1f" % (
-            ap * RAD_TO_DEG, ar * RAD_TO_DEG, hd * RAD_TO_DEG))
-
-        key = self._ori_pending
-        self._ori_ticks += 1
-
-        if key == 'yaw':
-            # baseline on the first tick so a stale start value can't bite;
-            # then heading change past the threshold, shortest way round
-            if self._ori_ticks == 1:
-                self._ori_heading0 = hd
-                return
-            d = ((hd - self._ori_heading0 + math.pi)
-                 % (2.0 * math.pi)) - math.pi
-            if abs(d) >= ORI_TRIP_ANGLE_RAD:
-                sign = 1 if d > 0 else -1
-                self._record_ori_obs(key, 'rate_yaw', sign)
-                self._end_ori_probe(key)
-                return
-        else:
-            # tilt trips on whichever displayed angle passes the threshold
-            if max(abs(ap), abs(ar)) >= ORI_TRIP_ANGLE_RAD:
-                axis = 'pitch' if abs(ap) >= abs(ar) else 'roll'
-                ang = ap if axis == 'pitch' else ar
-                self._record_ori_obs(key, axis, 1 if ang > 0 else -1)
-                self._end_ori_probe(key)
-                return
-
-        if self._ori_ticks >= ORI_PROBE_TIMEOUT_TICKS:
-            self._end_ori_probe(key)
-            self.ori_obs_lbls[key].setText(
-                "no trip - hold maneuver past %d deg"
-                % round(ORI_TRIP_ANGLE_RAD * RAD_TO_DEG))
-
     def _create_rc_tab(self):
         """Create RC calibration tab"""
         tab = QWidget()
@@ -950,8 +728,6 @@ class CalibrationWindow(QMainWindow):
             self.mag_chip.setText(label)
             self.mag_chip.setStyleSheet("color: #555; font-weight: bold;")
 
-        # Orientation tab: current values + probe capture
-        self._orientation_tick(cal_data, flight_data)
         
         # Populate stored calibration values from cal_data
         if cd_available:

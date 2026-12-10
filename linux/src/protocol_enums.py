@@ -614,7 +614,10 @@ class NavState(IntEnum):
 # ============================================================================
 class Config1Bits(IntFlag):
     """Config1 bit masks - matches params.h Config1"""
-    eUseInvertMag = 0x01           # bit 0
+    eUnused1_0 = 0x01              # bit 0 — FREE (was eUseInvertMag / Ext Mag).
+                                   # External-mag selection is derived by the FC
+                                   # from the probe socket (eMag2Sel), 2026-12-10.
+    eUseInvertMag = eUnused1_0     # legacy .af token — do not re-use
     eUseRTHDescend = 0x02          # bit 1
     eEmulationEnable = 0x08         # bit 3
     eUseAltHoldAlarm = 0x10       # bit 4

@@ -427,7 +427,8 @@ class TuningData:
     """Tuning telemetry (Tag=57) - from telem.c SendTuningPacket()
     Body: flags(1) + thr(1) + 3 axes×3×f32(36) + ident block 3×(4×f32+u32)(60)
           + summary version(1) + 60 words(240) [v4] + 45 authority words(180)
-          [v5] = 339 or 519.
+          [v5] = 339 or 519; v6 summary is 61 words (extra AltN word, the
+          IntE loop-tick denominator for limit occupancy) = 523.
     Rates in rad/s; axis output in native mixer units.
     Ident fields (Roll/Pitch/Yaw order): a, b (ARX params), sigA, sigB (standard
     errors), n (samples). Summary fields are bounded onboard accumulators; the
@@ -508,6 +509,9 @@ class TuningData:
     int_e_resets_roll: int = 0
     int_e_resets_pitch: int = 0
     int_e_resets_yaw: int = 0
+    int_e_limit_occ_roll: float = 0.0
+    int_e_limit_occ_pitch: float = 0.0
+    int_e_limit_occ_yaw: float = 0.0
     mag_innov_rms: float = 0.0
     mag_innov_max: float = 0.0
     mag_valid_count: int = 0
@@ -521,6 +525,7 @@ class TuningData:
     alt_hold_comp_rms: float = 0.0
     alt_hold_comp_max: float = 0.0
     baro_n: int = 0
+    alt_n: int = 0
     has_authority: bool = False
     auth_uu_roll: Tuple[float, ...] = field(default_factory=lambda: (0.0,) * 6)
     auth_uz_roll: Tuple[float, ...] = field(default_factory=lambda: (0.0,) * 3)
@@ -1443,7 +1448,7 @@ def parse_tuning_packet(data: bytes) -> Optional[TuningData]:
     if len(data) >= off + 1 + 60 * 4:
         version = data[off]
         off += 1
-        if version in (4, 5):
+        if version in (4, 5, 6):
             t.has_summary = True
             t.ident_summary_version = version
 
@@ -1495,8 +1500,15 @@ def parse_tuning_packet(data: bytes) -> Optional[TuningData]:
                 off += 4
             t.baro_n = extract_int32(data, off)
             off += 4
+            if version >= 6:
+                t.alt_n = extract_int32(data, off)
+                off += 4
+                for axis in ("roll", "pitch", "yaw"):
+                    hits = getattr(t, "int_e_limit_hits_" + axis)
+                    setattr(t, "int_e_limit_occ_" + axis,
+                            hits / t.alt_n if t.alt_n > 0 else 0.0)
 
-            if version == 5 and len(data) >= off + 45 * 4:
+            if version >= 5 and len(data) >= off + 45 * 4:
                 def read_floats(count):
                     nonlocal off
                     vals = tuple(extract_real32(data, off + 4 * i)
