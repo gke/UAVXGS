@@ -526,6 +526,16 @@ class TuningData:
     alt_hold_comp_max: float = 0.0
     baro_n: int = 0
     alt_n: int = 0
+    rate_gain_scale_mean: float = 1.0
+    rate_gain_scale_min: float = 1.0
+    rate_gain_scale_max: float = 1.0
+    rc_chan_min: list = field(default_factory=list)
+    rc_chan_max: list = field(default_factory=list)
+    pass_diff_rms: list = field(default_factory=list)
+    pass_diff_max: list = field(default_factory=list)
+    pass_n: int = 0
+    lag_b: list = field(default_factory=list)
+    lag_corr2: list = field(default_factory=list)
     has_authority: bool = False
     auth_uu_roll: Tuple[float, ...] = field(default_factory=lambda: (0.0,) * 6)
     auth_uz_roll: Tuple[float, ...] = field(default_factory=lambda: (0.0,) * 3)
@@ -545,6 +555,7 @@ class TuningData:
     auth_n: int = 0
     auth_sat_count: int = 0
     auth_flags: int = 0
+    ident_phys: list = field(default_factory=list)
 
     @property
     def armed(self) -> bool:
@@ -1355,6 +1366,40 @@ def parse_airframe_name(data: bytes) -> Optional[dict]:
     }
 
 
+def _phys_polar_k(values) -> float:
+    try:
+        auw_g, span_mm, root_mm, tip_mm = (values[0], values[1],
+                                           values[2], values[3])
+    except (IndexError, TypeError):
+        return 0.0
+    if auw_g <= 0 or span_mm <= 0 or root_mm <= 0 or tip_mm <= 0:
+        return 0.0
+    area = (span_mm / 1000.0) * ((root_mm + tip_mm) / 2000.0)
+    if area <= 0:
+        return 0.0
+    return 2.0 * (auw_g / 1000.0) * 9.80665 / (1.225 * area)
+
+
+def parse_phys_packet(data: bytes) -> Optional[dict]:
+    """Parse UAVXPhysPacket (Tag=61) - telem.c SendPhysPacket().
+
+    Body: Config.Phys[ePhysSlots] as little-endian float32, slot order fixed by
+    the PhysSlot enum in nvmem.h. The block is the measured physical description
+    (mass, span, chords, geometry, propulsion); the FC derives the glide polar K
+    from it in soar.c. All-zero means "not set", which gates soaring off. The GCS
+    sends the block from the airframe PHYS at commit, then compares this readback
+    against that file.
+    """
+    n = len(data) // 4
+    if n < 1:
+        return None
+    values = [extract_float32(data, 4 * i) for i in range(n)]
+    return {
+        'phys': values,
+        'polar_k': _phys_polar_k(values),
+    }
+
+
 def parse_execution_time(data: bytes) -> Optional[ExecTimeData]:
     """Parse UAVXExecutionTimePacket (Tag=67) - from telem.c SendExecutionTimeStatus()
     Body: execUs u32(4) + execPeakUs u32(4)
@@ -1448,7 +1493,7 @@ def parse_tuning_packet(data: bytes) -> Optional[TuningData]:
     if len(data) >= off + 1 + 60 * 4:
         version = data[off]
         off += 1
-        if version in (4, 5, 6):
+        if version in (4, 5, 6, 7, 8, 9):
             t.has_summary = True
             t.ident_summary_version = version
 
@@ -1507,6 +1552,41 @@ def parse_tuning_packet(data: bytes) -> Optional[TuningData]:
                     hits = getattr(t, "int_e_limit_hits_" + axis)
                     setattr(t, "int_e_limit_occ_" + axis,
                             hits / t.alt_n if t.alt_n > 0 else 0.0)
+            if version >= 7:
+                t.rate_gain_scale_mean = extract_real32(data, off)
+                off += 4
+                t.rate_gain_scale_min = extract_real32(data, off)
+                off += 4
+                t.rate_gain_scale_max = extract_real32(data, off)
+                off += 4
+                t.rc_chan_min = []
+                t.rc_chan_max = []
+                for _ in range(18):
+                    t.rc_chan_min.append(extract_real32(data, off))
+                    off += 4
+                    t.rc_chan_max.append(extract_real32(data, off))
+                    off += 4
+            if version >= 8:
+                t.pass_diff_rms = []
+                t.pass_diff_max = []
+                for _ in range(3):
+                    t.pass_diff_rms.append(extract_real32(data, off))
+                    off += 4
+                for _ in range(3):
+                    t.pass_diff_max.append(extract_real32(data, off))
+                    off += 4
+                t.pass_n = extract_int32(data, off)
+                off += 4
+                t.lag_b = []
+                t.lag_corr2 = []
+                for _ in range(2):
+                    t.lag_b.append([extract_real32(data, off + 4 * i)
+                                    for i in range(3)])
+                    off += 12
+                for _ in range(2):
+                    t.lag_corr2.append([extract_real32(data, off + 4 * i)
+                                        for i in range(3)])
+                    off += 12
 
             if version >= 5 and len(data) >= off + 45 * 4:
                 def read_floats(count):
@@ -1537,10 +1617,16 @@ def parse_tuning_packet(data: bytes) -> Optional[TuningData]:
                 t.auth_sat_count = extract_int32(data, off)
                 off += 4
                 t.auth_flags = extract_int32(data, off)
+                off += 4
                 if t.auth_n > 0:
                     t.auth_speed_mean = speed_sum / t.auth_n
                     t.auth_stick_rms = tuple(
                         (max(v, 0.0) / t.auth_n) ** 0.5 for v in stick_s2)
+
+            if version >= 9 and len(data) >= off + 32 * 4:
+                t.ident_phys = [extract_real32(data, off + 4 * i)
+                                for i in range(32)]
+                off += 32 * 4
 
     return t
 
@@ -1969,6 +2055,8 @@ def parse_packet(data: bytes, voltage_trim: float = 1.0) -> Tuple[Optional[objec
             return parse_ack_packet(body), tag
         case 57:
             return parse_tuning_packet(body), tag
+        case 61:
+            return parse_phys_packet(body), tag
         case 59:
             return parse_guidance_packet(body), tag
         case 62:

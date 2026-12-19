@@ -10,7 +10,7 @@ _TAG_NAMES = {
     18: "MIN", 19: "ORIGIN", 20: "WP", 21: "MISSION", 22: "RC",
     50: "REQUEST", 51: "ACK", 52: "MISC", 53: "UNUSED", 54: "UNUSED",
     55: "UNUSED", 56: "UNUSED", 57: "TUNING", 58: "UNUSED", 59: "GUIDANCE",
-    60: "UNUSED", 61: "UNUSED", 62: "CALIB", 63: "AFNAME",
+    60: "UNUSED", 61: "PHYS", 62: "CALIB", 63: "AFNAME",
     64: "WIND", 65: "UNUSED", 66: "SERIAL", 67: "EXEC",
     68: "UNUSED", 69: "LINK", 81: "GPSD",
 }

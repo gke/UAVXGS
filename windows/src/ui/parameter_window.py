@@ -43,6 +43,20 @@ from protocol_enums import (
     ALL_AIRFRAMES,
     AIRFRAME_NAMES,
 )
+
+# The Config.Phys slot order (nvmem.h PhysSlot), for the tag-61 block. The FC
+# derives the glide polar K from these measured facts in soar.c.
+_PHYS_KEYS = (
+    "PHYS_AUW_G", "PHYS_WINGSPAN_MM", "PHYS_ROOT_CHORD_MM", "PHYS_TIP_CHORD_MM",
+    "PHYS_TIP_SWEEP_MM", "PHYS_TIP_DIHEDRAL_MM", "PHYS_CG_MM", "PHYS_TAIL_ARM_MM",
+    "PHYS_STAB_CHORD_MM", "PHYS_STAB_SPAN_MM", "PHYS_MOTOR_COUNT",
+    "PHYS_MOTOR_THRUST_G", "PHYS_MOTOR_THRUST_A", "PHYS_MOTOR_THRUST_V",
+    "PHYS_MOTOR_W", "PHYS_PROP_INCH", "PHYS_PROP_PITCH_INCH", "PHYS_PROP_BLADES",
+    "PHYS_BATTERY_MAH", "PHYS_BATT_V", "PHYS_SPOILERS", "PHYS_ARM_MM",
+)
+_PHYS_SLOTS = 32
+_GRAVITY = 9.81
+_RHO_AIR = 1.225
 from protocol_constants import FlightState, FLIGHT_STATE_NAMES
 from packet_parser import *
 from core.data_manager import data_manager
@@ -370,6 +384,7 @@ def _fw_phys_rows(auw, wing, thrust, root, prop, curr, volt, batt):
         ("PHYS_STAB_CHORD_MM",   "Stab chord (mm)",   0, 0,      "Horizontal stabiliser chord (elevon wings: vertical fin chord)"),
         ("PHYS_STAB_SPAN_MM",    "Stab span (mm)",    0, 0,      "Horizontal stabiliser span (elevon wings: vertical fin height)"),
         ("PHYS_MOTOR_COUNT",     "Motors",            0, 1,      "Number of motors"),
+        ("PHYS_SPOILERS",        "Spoilers (1/0)",    0, 0,      "1 = spoilers/spoilerons fitted and wired (Greg, 2026-12-13: aileron aircraft have spoileron capacity; BirdOfTime has spoilers; everything else 0)"),
     ]
 
 
@@ -764,7 +779,6 @@ class ParameterWindow(QMainWindow):
         (ParamIndex.FW_ROLL_AUTHORITY, "Roll Auth (%)", 100),
         (ParamIndex.FW_PITCH_AUTHORITY, "Pitch Auth (%)", 100),
         (ParamIndex.FW_YAW_AUTHORITY, "Yaw Auth (%)", 100),
-        (ParamIndex.FW_BOARD_PITCH_ANGLE, "Board Pitch (Deg)", 0),
     ]
 
     def __init__(self, parent=None, configuration_required=False):
@@ -1632,7 +1646,7 @@ class ParameterWindow(QMainWindow):
                         return 'MR'
                     cat = self._category_for_af(af.value)
                     return self._CATEGORY_LABELS.get(cat, 'MR')
-        except OSError:
+        except (OSError, TypeError):
             pass
         return 'MR'
 
@@ -2445,6 +2459,21 @@ class ParameterWindow(QMainWindow):
         self._phys_cg_lbl.hide()
         layout.addWidget(self._phys_cg_lbl)
 
+        # The FC's stored PHYS block (Config.Phys) against the loaded .af's
+        # PHYS block. A mismatch is the witness that the board is not running
+        # the airframe the operator has loaded; the FC derives the glide polar
+        # K from the stored block.
+        self._phys_polar_lbl = QLabel("")
+        self._phys_polar_lbl.setWordWrap(True)
+        self._phys_polar_lbl.setStyleSheet("font-weight: bold; font-size: 10px;")
+        self._phys_polar_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._phys_polar_lbl.setToolTip(
+            "FC Config.Phys block (measured PHYS inputs, sent at commit) "
+            "against the loaded .af. The FC derives glide polar K from it; "
+            "an all-zero block disables soaring.")
+        self._phys_polar_lbl.hide()
+        layout.addWidget(self._phys_polar_lbl)
+
         group.setLayout(layout)
         return group
 
@@ -2670,6 +2699,8 @@ class ParameterWindow(QMainWindow):
 
         if hasattr(self, '_phys_cg_lbl'):
             self._update_cg_advisory()
+
+        self._update_polar_label()
 
         if hasattr(self, '_phys_hover_lbl'):
             cat = self._category_for_af(self._current_af_type)
@@ -3569,6 +3600,12 @@ class ParameterWindow(QMainWindow):
             cl_cruise = 0.5
             v_cruise = (2.0 * mass_kg * 9.81 / (rho * wing_area * cl_cruise)) ** 0.5
 
+            # Glide polar K = 2mg/(rho*S): the FC's CorrectNettoRate() uses it
+            # as CL0*V^2 for both sink terms. Derived for display and for the
+            # commit-time stage; it is never stored in the .af.
+            if wing_area > 0:
+                result['PHYS_POLAR_K'] = f'{2.0 * mass_kg * _GRAVITY / (rho * wing_area):.4f}'
+
             # Dynamic pressure at cruise
             qbar = 0.5 * rho * v_cruise * v_cruise
 
@@ -3645,6 +3682,124 @@ class ParameterWindow(QMainWindow):
             result['PHYS_MASS_KG'] = f'{mass_kg:.3f}'
 
         return result
+
+    @staticmethod
+    def _parse_physics(path):
+        """Read .af file and return dict of PHYS_* key/value pairs.
+
+        Same logic as AfLoadDialog._parse_physics — extract every line
+        beginning with ``PHYS_`` and capture the right-hand side.
+        """
+        try:
+            with open(path) as f:
+                content = f.read()
+            meta = {}
+            for line in content.split('\n'):
+                if line.startswith('PHYS_'):
+                    parts = line.split('=', 1)
+                    if len(parts) == 2:
+                        meta[parts[0].strip()] = parts[1].strip()
+            return meta
+        except:
+            return {}
+
+    def phys_block(self):
+        """The 32-slot Config.Phys block from the loaded airframe's PHYS.
+
+        The FC holds no airframe description of its own, so the GCS reads the
+        measured PHYS facts off the file on disk (the authority, not widget
+        state) and stages them in tag 61 at commit. The FC derives the glide
+        polar K from this block in soar.c. Returns None when no airframe file
+        is known, so a params-only commit leaves what the FC holds untouched;
+        an all-zero block is the FC's "unset", which gates soaring off.
+        """
+        path = self._current_airframe_path
+        if not path or not os.path.exists(path):
+            return None
+        meta = self._parse_physics(path)
+        values = []
+        for key in _PHYS_KEYS:
+            try:
+                values.append(float(meta.get(key, 0) or 0))
+            except (TypeError, ValueError):
+                values.append(0.0)
+        values.extend([0.0] * (_PHYS_SLOTS - len(values)))
+        return values
+
+    @staticmethod
+    def _phys_block_polar_k(values):
+        """Glide polar K = 2mg/(rho*S) from a Config.Phys block."""
+        try:
+            auw_g, span_mm, root_mm, tip_mm = (float(values[0]),
+                float(values[1]), float(values[2]), float(values[3]))
+        except (IndexError, TypeError, ValueError):
+            return 0.0
+        if auw_g <= 0 or span_mm <= 0 or root_mm <= 0 or tip_mm <= 0:
+            return 0.0
+        area = (span_mm / 1000.0) * ((root_mm + tip_mm) / 2000.0)
+        return 2.0 * (auw_g / 1000.0) * _GRAVITY / (_RHO_AIR * area)
+
+    def _phys_mismatch(self, fc_values, expected):
+        """Slot names where the FC's stored PHYS differs from the .af block."""
+        if fc_values is None or expected is None:
+            return []
+        bad = []
+        for i, key in enumerate(_PHYS_KEYS):
+            fc = float(fc_values[i]) if i < len(fc_values) else 0.0
+            ex = expected[i]
+            if abs(fc - ex) > max(1e-3, 1e-3 * abs(ex)):
+                bad.append(key)
+        return bad
+
+    def update_fc_phys(self, values):
+        """Record the FC's stored Config.Phys block (tag 61) and refresh the label."""
+        values = list(values or [])
+        if self.parent_window is not None:
+            self.parent_window.fc_phys = values
+        expected = self.phys_block()
+        if expected is not None and values:
+            if not any(v > 0.0 for v in values):
+                self._log("  ⚠️ FC holds no PHYS block (0) — soaring is disabled; "
+                          "commit the airframe to store it")
+            else:
+                bad = self._phys_mismatch(values, expected)
+                if bad:
+                    k_fc = self._phys_block_polar_k(values)
+                    self._log(f"  ⚠️ FC PHYS block ≠ loaded airframe on "
+                              f"{len(bad)} field(s) (FC K={k_fc:.2f}): "
+                              + ", ".join(bad[:6]))
+        self._update_polar_label()
+
+    def _update_polar_label(self):
+        """Show the FC's stored PHYS against the loaded .af's PHYS block."""
+        if not hasattr(self, '_phys_polar_lbl'):
+            return
+        if self._category_for_af_file(self._current_airframe_path) != 'FW':
+            self._phys_polar_lbl.hide()
+            return
+        fc = getattr(self.parent_window, 'fc_phys', None)
+        expected = self.phys_block()
+        if fc is None:
+            text, colour = "PHYS (FC): not read", "#888888"
+        elif expected is None:
+            text, colour = "PHYS (FC): stored (no airframe file)", "#888888"
+        elif not any(v > 0.0 for v in fc):
+            text, colour = "Glide polar K (FC): unset — soaring disabled", "#e74c3c"
+        else:
+            bad = self._phys_mismatch(fc, expected)
+            k_fc = self._phys_block_polar_k(fc)
+            if k_fc <= 0.0:
+                text, colour = "PHYS (FC): no wing area — soaring disabled", "#e74c3c"
+            elif bad:
+                text = (f"PHYS (FC) ≠ .af on {len(bad)}: "
+                        + ", ".join(b.replace("PHYS_", "") for b in bad[:3]))
+                colour = "#e74c3c"
+            else:
+                text, colour = f"Glide polar K (FC): {k_fc:.1f} (PHYS matches .af)", "#27ae60"
+        self._phys_polar_lbl.setText(text)
+        self._phys_polar_lbl.setStyleSheet(
+            f"color: {colour}; font-weight: bold; font-size: 10px;")
+        self._phys_polar_lbl.show()
 
     def _add_pid_row(self, layout, row, entry):
         """Add the three axis spins + parameter label for one PID_PARAMS row."""
@@ -4215,12 +4370,23 @@ class ParameterWindow(QMainWindow):
 
         self.config1_checks = []
         config1_bits = [
-            ("Unused 1-0", 0, True,
-             "Unused — free config bit (Config1 bit 0), was Ext Mag / Mag Invert. "
-             "The FC derives external-mag selection from the probe socket "
-             "(eMag2Sel) and assumes an arrow-forward GPS/mag unit; no setting needed."),
+            ("Slope Soar", 0, False,
+             "Slope Soar — SET: this sortie is slope soaring (config tells "
+             "the FC slope, not thermal; Greg 2026-12-12). The FC will not "
+             "circle thermals even with the Lift switch high. CLEAR: thermal "
+             "soaring. Default by AFType in the .af (flying wings set, "
+             "rudder-elevator/spoileron clear); flip per sortie as needed. "
+             "Lift switch: low Escape, mid Chill (default resting position, "
+             "no thermal capability), high Soar. "
+             "FC slope line-hold law coded v1 2026-12-13 (seek + beat "
+             "hold, no DEM); flight test owed."),
             ("Autoland", 1), ("Use Mag", 2),
-            ("Emulation", 3, True, "Emulation disabled — commissioning is real flight only."),
+            ("Emulation", 3, False,
+             "Emulation — the FC synthesizes every sensor from a kinematic "
+             "plant (demand-following attitude/position/altitude plus "
+             "thermal blobs); physical outputs stay zero. For bench "
+             "mission checks only — never set in a flight airframe "
+             "(Greg, 2026-12-13)."),
             ("AH Alarm", 4), ("Offset Home", 5),
             ("Batt I/V", 6, False,
              "Batt I/V — battery current and voltage sensors fitted. When clear, "
@@ -5038,6 +5204,7 @@ class ParameterWindow(QMainWindow):
         phys_meta = {k: v for k, v in meta.items() if k.startswith('PHYS_')}
         if phys_meta:
             self._load_phys_from_metadata(phys_meta)
+        self._update_polar_label()
         connected = bool(self.parent_window
                          and getattr(self.parent_window, 'connected', False))
         # Load is LOCAL only (Greg 2026-10-07): the values replace the UI and
@@ -5747,14 +5914,24 @@ class ParameterWindow(QMainWindow):
 
         The tag-77 block carries every parameter, so it replaces both the
         tag-17 batch and the tag-72 commit: the FC verifies the CRC, writes the
-        whole config to flash in one blocking pass, conditions it, ACKs, and
-        reboots. AFName is staged first (tag 75) so it rides the same config
-        write — `RefreshConfig` writes the whole ConfigStruct including the name.
+        whole config to flash in one blocking pass, conditions it and ACKs; the
+        GCS then sends tag 78 to reboot. AFName (tag 75) and the derived block
+        (tag 61) are staged first so they ride the same config write —
+        `RefreshConfig` writes the whole ConfigStruct including both.
         """
         self._snapshot_written_image()
         self.dirty_params.clear()
         if self.parent_window and hasattr(self.parent_window, 'send_afname'):
             self.parent_window.send_afname(self._airframe_name_to_persist())
+        # PHYS belongs to the airframe, so only an airframe load can change
+        # it. A params-only commit (no .af loaded) must leave whatever the FC
+        # holds alone rather than zeroing a good PHYS block.
+        if self.parent_window and hasattr(self.parent_window, 'send_phys'):
+            block = self.phys_block()
+            if block is None:
+                self._log("  ℹ️ No airframe file — PHYS block left as the FC holds it")
+            else:
+                self.parent_window.send_phys(block)
         if self.parent_window and hasattr(self.parent_window, 'send_param_image'):
             self.parent_window.send_param_image()
         # Don't verify immediately — the FC no longer resets after the commit;

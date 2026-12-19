@@ -155,7 +155,7 @@ FLAG_BIT_DEFS = {
     58: ('fs', 'FS', 'Failsafe (LQ < 50%)'),
     59: ('unused59', 'unused59', 'Reserved: NewNavUpdate retired 2026-11-17 — the position clock moved to bit 66'),
     60: ('nv_mem', 'NVMem', 'Have NV Memory'),
-    61: ('rapid_desc', 'Diving', 'Using Rapid Descent'),
+    61: ('escaping', 'Escaping', 'In-flight Escape active: DiveMode demand in flight (FW Lift low end / MR dive pot)'),
     62: ('turn_wp', 'TurnWP', 'Using Turn To WP'),
     63: ('glide', 'Glide', 'Gliding'),
     64: ('unused64', 'unused64', 'Reserved: NewMag removed 2026-10-18'),
@@ -175,7 +175,7 @@ FLAG_BIT_DEFS = {
     78: ('offset_home', 'OffsetHome', 'Using Offset Home'),
     79: ('gps_hdg', 'GPSHdg', 'Valid GPS Heading'),
     80: ('bad_bus', 'BadBus', 'Bad Bus Device Config'),
-    81: ('dive_mode', 'Dive', 'Dive Mode'),
+    81: ('escape', 'Escape', 'Escape demand: FC DiveMode bit — FW Lift switch low end / MR dive pot (in flight: Escaping bit 61)'),
     82: ('test_mission', 'TestMission', 'Test Mission Enabled'),
     83: ('mag_yaw_disagree', 'YawDrift', 'Mag/Yaw Disagreement'),
     84: ('gps_absent', 'NoGPS', 'No GPS receiver detected (port not wired, or nothing ever received on it)'),
@@ -184,8 +184,8 @@ FLAG_BIT_DEFS = {
     86: ('gyros_erected', 'GyrosErected', 'Gyro bias grab succeeded this arming (used by the in-flight bias observer)'),
     87: ('batt_iv', 'BattIV', 'Battery current/voltage sensing fitted (Config1 bit 6); when clear the FC forces the low-battery alarm false and reports 0 V / 0 A'),
     88: ('baro_hot', 'BaroHot', 'Barometer warm: 200 samples or 10 s after boot'),
-    89: ('unused89', 'unused89', 'Reserved'),
-    90: ('unused90', 'unused90', 'Reserved'),
+    89: ('in_lift', 'InLift', 'Lift detected: filtered vario above the thermal-entry threshold'),
+    90: ('unused_escaping', 'unusedEscaping', 'Reserved: retired 2026-12-14, in-flight Escaping now bit 61'),
     91: ('unused91', 'unused91', 'Reserved'),
     92: ('unused92', 'unused92', 'Reserved'),
     93: ('unused93', 'unused93', 'Reserved'),
@@ -197,14 +197,14 @@ FLAG_BIT_DEFS = {
 # missing from every group renders nowhere.
 FLAG_GROUPS = [
     ('Attitude & Control', [12, 26, 4, 56]),
-    ('Altitude', [0, 14, 23, 21, 61, 2, 46, 65]),
+    ('Altitude', [0, 14, 23, 21, 65]),
+    ('Soaring / Escape', [51, 81, 46, 61, 2]),
     ('Navigation', [15, 36, 16, 17, 18, 19, 24, 70]),
     ('RTH / Landing', [20, 72, 45, 3, 30]),
     ('Origin / Home', [7, 28, 78]),
     ('GPS', [6, 52, 79, 57, 84, 85]),
     ('Sensors / Health', [47, 8, 10, 44, 41, 76, 55, 22, 83, 95, 88]),
-    ('RC & Input', [35, 53, 75, 58, 77, 81]),
-    ('Soaring / Glide', [51, 63, 69]),
+    ('RC & Input', [35, 53, 75, 58, 77]),
     ('Flight Mode / Throttle', [25, 40, 13]),
     ('Arming / Power', [29, 39, 5]),
     ('System / Debug', [34, 67, 49, 80]),
@@ -580,6 +580,7 @@ class MainWindow(QMainWindow):
         self._revision_from_afname = False
         self._pending_flash_airframe_name = None
         self._pending_configuration_required = None
+        self.fc_phys = None
         self._last_tune = None
         self._last_rx_time = 0.0
         self._pf_term_mask = 0
@@ -1777,6 +1778,7 @@ class MainWindow(QMainWindow):
         3: "parameter table changed since the config was written",
         4: "ConfigStruct layout changed (firmware updated)",
         5: "config flash blank - nothing has ever been committed",
+        6: "config checksum mismatch (torn/corrupt config block)",
     }
 
     def _report_reset_cause(self, parsed):
@@ -2344,6 +2346,7 @@ class MainWindow(QMainWindow):
         else:
             self.send_request(PacketTag.PARAM_TAGGED_READ, 255, 0, None)
         self.send_request(PacketTag.AFNAME, 0, 0, None)
+        self.send_request(PacketTag.PHYS, 0, 0, None)
         self.send_request(PacketTag.TUNING, 0, 0, None)
         self.send_request(PacketTag.INIT_STATE, 0, 0, None)
         self._identify_poll_timer.start(1000)
@@ -2575,6 +2578,37 @@ class MainWindow(QMainWindow):
             self._trace(f"📤 [commit] Sent AFName: {body.decode('ascii')!r} ({len(packet)} B wired, write()={n})", "Info")
         except Exception as e:
             self._trace(f"❌ [commit] Failed to send AFName: {e}", "Errors")
+
+    def send_phys(self, values):
+        """Stage the Config.Phys block (tag 61) before the commit.
+
+        The block is the measured physical description from the airframe PHYS:
+        the FC derives the glide polar K from it in soar.c and records it in
+        Identify. Staging is RAM-only; the tag-77 flash write persists it in the
+        same ConfigStruct pass as the parameters.
+        """
+        if self._tx_muted:
+            self.log_debug("🔇 TX muted until tag 79 - PHYS block dropped", "Warnings")
+            return
+        if not self.connected or not self.telemetry:
+            self._trace("❌ [commit] Cannot send PHYS block - not connected", "Errors")
+            return
+        serial_port = getattr(self.telemetry, 'serial', None)
+        if not serial_port or not serial_port.is_open:
+            self._trace("❌ [commit] Serial port not open - cannot send PHYS block", "Errors")
+            return
+        block = [float(x) for x in values][:32]
+        while len(block) < 32:
+            block.append(0.0)
+        raw_data = bytearray([PacketTag.PHYS])
+        raw_data.extend(struct.pack('<H', 128))
+        raw_data.extend(struct.pack('<32f', *block))
+        packet = self._build_packet_with_checksum(raw_data)
+        try:
+            n = self.telemetry.write(packet)
+            self._trace(f"📤 [commit] Sent PHYS block ({len(packet)} B wired, write()={n})", "Info")
+        except Exception as e:
+            self._trace(f"❌ [commit] Failed to send PHYS block: {e}", "Errors")
 
     def send_param_commit(self):
         """Tell FC to save current params to flash."""
@@ -3170,7 +3204,7 @@ class MainWindow(QMainWindow):
             18: "Min", 19: "Origin", 20: "WP", 21: "Mission", 22: "RC",
             50: "Request", 51: "ACK", 52: "Misc", 53: "Unused", 54: "Unused",
             55: "Unused", 56: "Unused", 57: "Tuning", 58: "Unused", 59: "Guidance",
-            60: "Unused", 61: "Unused", 62: "Calibration", 63: "AFName",
+            60: "Unused", 61: "Derived", 62: "Calibration", 63: "AFName",
             64: "Wind", 65: "Unused", 66: "SerialPorts", 67: "ExecTime",
             68: "Unused", 69: "LinkStats", 70: "InitState", 71: "ParamRead",
             76: "I2CErrors", 77: "ParamImage", 79: "State", 80: "BBDownload",
@@ -3475,6 +3509,14 @@ class MainWindow(QMainWindow):
                 packet_logger.log_received(59, "GUIDANCE", parsed)
                 if self.flight_data and hasattr(parsed, 'distance'):
                     self.flight_data.distance_to_wp = parsed.distance
+
+            case 61:
+                packet_logger.log_received(61, "PHYS", parsed)
+                if isinstance(parsed, dict) and 'phys' in parsed:
+                    values = parsed['phys']
+                    self.log_debug(f"  PHYS: K = {parsed.get('polar_k', 0.0):.3f}", "Info")
+                    if self.param_window is not None:
+                        self.param_window.update_fc_phys(values)
 
             case 62:
                 packet_logger.log_received(62, "CALIB", parsed)
@@ -3938,29 +3980,8 @@ class MainWindow(QMainWindow):
 
             is_active = bit < len(flag_bits) and flag_bits[bit]
 
-            if flag_key == 'dive_mode':
-                dive_map = None
-                if self.param_window is not None:
-                    try:
-                        dive_map = int(self.param_window._get_param_value(ParamIndex.RX_AUX7_CH))
-                    except Exception:
-                        dive_map = None
-                discovered = getattr(self.flight_data, 'discovered_channels', 0) if self.flight_data else 0
-                rc_phys = getattr(self.flight_data, 'rc_physical', None) if self.flight_data else None
-                if not rc_phys:
-                    rc_phys = getattr(self.flight_data, 'rc_raw', []) if self.flight_data else []
-                active_high = (
-                    dive_map is not None
-                    and 0 <= dive_map < discovered
-                    and dive_map < len(rc_phys)
-                    and rc_phys[dive_map] > 1700
-                )
-                if active_high:
-                    color, text_color, font_weight = "#e74c3c", "white", "bold"
-                else:
-                    color, text_color, font_weight = "#ddd", "#666", "normal"
             # 3-state CRSF flags: always show when CRSF active, color by value
-            elif flag_key in ('lq', 'rssi', 'snr') and crsf_active:
+            if flag_key in ('lq', 'rssi', 'snr') and crsf_active:
                 if flag_key == 'lq':
                     val = self.link_stats.uplink_lq
                     if val >= 80:
@@ -3990,7 +4011,7 @@ class MainWindow(QMainWindow):
                     color = "#3cb371"
                     text_color = "white"
                     font_weight = "bold"
-                elif flag_key in ['low_batt', 'land_sw', 'mag_fail', 'baro_fail', 'loss', 'fs']:
+                elif flag_key in ['low_batt', 'land_sw', 'mag_fail', 'baro_fail', 'loss', 'fs', 'escape', 'escaping']:
                     color = "#e74c3c"
                     text_color = "white"
                     font_weight = "bold"

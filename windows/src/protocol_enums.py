@@ -67,7 +67,7 @@ class PacketTag(IntEnum):
     DIAG_AXIS = 82   # high-rate in-flight single/dual axis diagnostic
     THROTTLE = 83    # ConditionThrottle demand / command / rule
     UNUSED_ALTITUDE_CONTROL = 60
-    UNUSED_SOARING = 61
+    PHYS = 61  # Config.Phys[] readback/stage (measured PHYS inputs)
     CALIBRATION = 62
     AFNAME = 63
     WIND = 64
@@ -560,7 +560,12 @@ class FlightState(IntEnum):
 # Nav States (from protocol_constants.py)
 # ============================================================================
 class NavState(IntEnum):
-    """Navigation state machine states"""
+    """Navigation state machine states.
+
+    Mirror of FC ``enum NavStates`` (UAVXArmQ/src/auto.h) — update
+    together when the FC adds a state (e.g. escape/departure
+    states, Greg 2026-12-13). Unmapped values display as Unknown(n).
+    """
     eHoldingStation = 0
     eReturningHome = 1
     eAtHome = 2
@@ -581,6 +586,7 @@ class NavState(IntEnum):
     eJustGliding = 17
     eWPAltFail = 18
     eWPProximityFail = 19
+    eEscaping = 20
 
     @classmethod
     def get_name(cls, state: int) -> str:
@@ -604,7 +610,8 @@ class NavState(IntEnum):
             cls.eAltitudeLimiting: "Alt Lim",
             cls.eJustGliding: "Gliding",
             cls.eWPAltFail: "ALTFAIL",
-            cls.eWPProximityFail: "PROXFAIL"
+            cls.eWPProximityFail: "PROXFAIL",
+            cls.eEscaping: "Escape"
         }
         return names.get(state, f"Unknown({state})")
 
@@ -614,10 +621,14 @@ class NavState(IntEnum):
 # ============================================================================
 class Config1Bits(IntFlag):
     """Config1 bit masks - matches params.h Config1"""
-    eUnused1_0 = 0x01              # bit 0 — FREE (was eUseInvertMag / Ext Mag).
-                                   # External-mag selection is derived by the FC
-                                   # from the probe socket (eMag2Sel), 2026-12-10.
-    eUseInvertMag = eUnused1_0     # legacy .af token — do not re-use
+    # bit 0 — SlopeSoar: SET = slope-soaring sortie (config tells the FC
+    # slope, not thermal; Greg 2026-12-12, no extra switch). CLEAR =
+    # thermal soaring. Default by AFType in the canonical .af files:
+    # eElevonAF/eDeltaAF (flying wings) set, eRudderElevatorAF /
+    # eAileronSpoilerFlapsAF (rudder-elevator, spoileron) clear.
+    eSlopeSoar = 0x01
+    eUnused1_0 = eSlopeSoar        # legacy name
+    eUseInvertMag = eSlopeSoar     # legacy .af token — do not re-use
     eUseRTHDescend = 0x02          # bit 1
     eEmulationEnable = 0x08         # bit 3
     eUseAltHoldAlarm = 0x10       # bit 4
@@ -811,7 +822,7 @@ class ParamIndex(IntEnum):
     MAX_YAW_RATE = 63          # 64
     FW_ROLL_PITCH_FF = 64      # 65
     FW_PITCH_THROTTLE_FF = 65  # 66
-    UNUSED_ALT_VEL_INT_LIMIT = 66  # 67
+    UNUSED_67 = 66  # 67 — was PolarK; now a GCS-derived Config field (tag 61)
     FW_THR_CUT = 67            # 68 — FW throttle-cut threshold (below: snap to 0; see control.c ShapeFWThrottle)
     NAV_MAX_ANGLE = 68         # 69
     FW_SPOILER_DECAY_PERCENT_PS = 69  # 70
@@ -826,7 +837,7 @@ class ParamIndex(IntEnum):
     NAV_HEADING_TURNOUT = 78   # 79
     ALT_HOLD_THR_COMP_DECAY_PERCENT_PS = 79  # 80
     YAW_SYMMETRY_FACTOR = 80       # 81
-    FW_BOARD_PITCH_ANGLE = 81  # 82
+    UNUSED_82 = 81             # 82
     MAX_ROLL_RATE = 82         # 83
     MAX_PITCH_RATE = 83        # 84
     CURRENT_SCALE = 84          # 85

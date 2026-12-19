@@ -80,7 +80,7 @@ PARAMETER_DEFS: Dict[int, Parameter] = {
     63: Parameter("MaxYawRate", "Max yaw rate"),
     64: Parameter("FWRollPitchFF", "FW roll-pitch feedforward"),
     65: Parameter("FWPitchThrottleFF", "FW pitch-throttle feedforward"),
-    66: Parameter("Unused67", "[unused] AltVelIntLimit"),
+    66: Parameter("Unused67", "Unused -- was PolarK, now a GCS-derived Config field (tag 61)"),
     67: Parameter("FWThrCut", "FW throttle cut threshold"),
     68: Parameter("NavMaxAngle", "Nav max bank angle"),
     69: Parameter("FWSpoilerDecayPercentPS", "FW spoiler decay (%/s)"),
@@ -95,7 +95,7 @@ PARAMETER_DEFS: Dict[int, Parameter] = {
     78: Parameter("NavHeadingTurnout", "Nav heading turnout"),
     79: Parameter("AltHoldThrCompDecayPercentPS", "Alt hold throttle comp decay (%/s)"),
     80: Parameter("YawSymmetryFactor", "Yaw symmetry factor — limits the yaw differential to the throttle headroom (MR only)"),
-    81: Parameter("FWBoardPitchAngle", "FW board pitch angle"),
+    81: Parameter("Unused82", "FW board pitch angle"),
     82: Parameter("MaxRollRate", "Max roll rate"),
     83: Parameter("MaxPitchRate", "Max pitch rate"),
     84: Parameter("CurrentScale", "Current scale (A)"),
@@ -357,7 +357,7 @@ PARAM_DISPLAY_MULT: Dict[int, float] = {
     78: 57.29577951308231,
     79: 1,
     80: 100,
-    81: 57.29577951308231,
+    81: 1,
     82: 57.29577951308231,
     83: 57.29577951308231,
     84: 1,
@@ -488,7 +488,7 @@ PARAM_CLASS_OF: Dict[int, str] = {
     78: "eClassAngle",
     79: "eClassExplicit",
     80: "eClassPct",
-    81: "eClassAngleBipolar",
+    81: "eClassExplicit",
     82: "eClassRate",
     83: "eClassRate",
     84: "eClassAmps",
@@ -627,7 +627,7 @@ PARAM_LIMITS: Dict[int, Tuple[float, float]] = {
     78: (0, 1.047198),
     79: (0, 0.2),
     80: (0, 1),
-    81: (-0.349066, 0.349066),
+    81: (0, 255),
     82: (0.1, 10.471976),
     83: (0.1, 10.471976),
     84: (0, 255),
@@ -743,7 +743,7 @@ PARAM_TYPES: Dict[int, str] = {
     63: 'FLOAT',
     64: 'FLOAT',
     65: 'FLOAT',
-    66: 'FLOAT',
+    66: 'U8',
     67: 'FLOAT',
     68: 'FLOAT',
     69: 'FLOAT',
@@ -758,7 +758,7 @@ PARAM_TYPES: Dict[int, str] = {
     78: 'FLOAT',
     79: 'FLOAT',
     80: 'FLOAT',
-    81: 'FLOAT',
+    81: 'U8',
     82: 'FLOAT',
     83: 'FLOAT',
     84: 'FLOAT',
@@ -820,4 +820,4 @@ PARAM_BOOT_REQUIRED: set = {
 # Reproduces the FC's ParamMetaDigest() over type+cls+boot+label+min+max+scale.
 # Tag 58 asked for index 0xFF answers with the FC's own digest: a mismatch means this
 # projection is stale, so regenerate it (default_val is outside the digest by design).
-PARAM_META_DIGEST: int = 0xF85EF399
+PARAM_META_DIGEST: int = 0xB14CA904

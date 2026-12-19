@@ -73,7 +73,7 @@ def raw_to_percent(raw_value: int) -> float:
 # Backward Compatibility - Flight State Names (use FlightState.get_name())
 # ============================================================================
 FLIGHT_STATE_NAMES = {i: FlightState.get_name(i) for i in FlightState}
-NAV_STATE_NAMES = {i: NavState.get_name(i) for i in range(20)}
+NAV_STATE_NAMES = {i: NavState.get_name(i) for i in NavState}
 
 # Flight state constants
 FLIGHT_STARTING = FlightState.eStarting
@@ -110,6 +110,7 @@ NAV_ALTITUDE_LIMITING = NavState.eAltitudeLimiting
 NAV_JUST_GLIDING = NavState.eJustGliding
 NAV_WP_ALT_FAIL = NavState.eWPAltFail
 NAV_WP_PROXIMITY_FAIL = NavState.eWPProximityFail
+NAV_ESCAPING = NavState.eEscaping
 
 # Re-export all enums and helpers
 __all__ = [
